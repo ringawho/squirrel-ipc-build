@@ -1,0 +1,263 @@
+name: Build Squirrel macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      squirrel_ref:
+        description: "Upstream rime/squirrel tag or ref to build (leave empty for latest release)"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish GitHub Release and update Homebrew Cask"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*"
+  schedule:
+    # Check for new upstream releases once per week (Monday 02:23 UTC).
+    - cron: "23 2 * * 1"
+
+permissions:
+  contents: write
+
+jobs:
+  resolve:
+    name: Resolve Squirrel version
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      squirrel_ref: ${{ steps.resolve.outputs.squirrel_ref }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+    steps:
+      - name: Select upstream version and release tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_SQUIRREL_REF: ${{ inputs.squirrel_ref || '' }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release || false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?$")
+
+          def latest_upstream_version() -> str:
+              refs = subprocess.check_output(
+                  [
+                      "git", "ls-remote", "--tags", "--refs",
+                      "https://github.com/rime/squirrel.git",
+                  ],
+                  text=True,
+              )
+              versions = {}
+              for line in refs.splitlines():
+                  _, ref = line.split("\t", 1)
+                  version = ref.removeprefix("refs/tags/")
+                  match = VERSION_RE.fullmatch(version)
+                  if match:
+                      key = (
+                          int(match.group(1)),
+                          int(match.group(2)),
+                          int(match.group(3) or 0),
+                      )
+                      versions[key] = version
+              if not versions:
+                  raise SystemExit("No upstream Squirrel version tags found")
+              return versions[max(versions)]
+
+          event = os.environ["GITHUB_EVENT_NAME"]
+          requested_ref = os.environ["REQUESTED_SQUIRREL_REF"].strip()
+          publish_release = os.environ["PUBLISH_RELEASE"].lower() == "true"
+          squirrel_ref = ""
+          release_tag = ""
+          should_build = True
+
+          if event == "push":
+              release_tag = os.environ["GITHUB_REF_NAME"]
+              match = re.fullmatch(r"v(\d+\.\d+(?:\.\d+)?)(?:-[0-9A-Za-z.-]+)?", release_tag)
+              if not match:
+                  raise SystemExit(
+                      "Tag must look like v1.1.2 or v1.1.2-1: " + release_tag
+                  )
+              squirrel_ref = match.group(1)
+          elif event == "schedule":
+              squirrel_ref = latest_upstream_version()
+              release_tag = "v" + squirrel_ref
+
+              build_repo = (
+                  f"https://x-access-token:{os.environ['GH_TOKEN']}"
+                  f"@github.com/{os.environ['GITHUB_REPOSITORY']}.git"
+              )
+              existing = subprocess.check_output(
+                  [
+                      "git", "ls-remote", "--tags", "--refs", build_repo,
+                      f"refs/tags/{release_tag}",
+                  ],
+                  text=True,
+              )
+              should_build = not bool(existing.strip())
+              if not should_build:
+                  print(f"{release_tag} already exists; nothing to do")
+          elif event == "workflow_dispatch":
+              squirrel_ref = requested_ref or latest_upstream_version()
+              if publish_release:
+                  if not VERSION_RE.fullmatch(squirrel_ref):
+                      raise SystemExit(
+                          "publish_release requires an upstream version tag (e.g. 1.1.2), got: "
+                          + squirrel_ref
+                      )
+                  release_tag = "v" + squirrel_ref
+          else:
+              raise SystemExit(f"Unsupported event: {event}")
+
+          print(f"Squirrel ref: {squirrel_ref}")
+          print(f"Release tag: {release_tag or '(artifact only)'}")
+          print(f"Should build: {should_build}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"should_build={str(should_build).lower()}\n")
+              output.write(f"squirrel_ref={squirrel_ref}\n")
+              output.write(f"release_tag={release_tag}\n")
+          PY
+
+  build-macos:
+    name: macOS (Universal)
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      SQUIRREL_REF: ${{ needs.resolve.outputs.squirrel_ref }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+      SQUIRREL_BUNDLED_RECIPES: "lotem/rime-octagram-data lotem/rime-octagram-data@hant"
+      ARCHS: "arm64 x86_64"
+
+    steps:
+      - name: Checkout build repository
+        uses: actions/checkout@v4
+
+      - name: Clone upstream Squirrel and apply IPC patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          SQUIRREL_DIR="$RUNNER_TEMP/squirrel"
+          rm -rf "$SQUIRREL_DIR"
+          if ! git clone --depth 1 --branch "$SQUIRREL_REF" https://github.com/rime/squirrel.git "$SQUIRREL_DIR"; then
+            git clone https://github.com/rime/squirrel.git "$SQUIRREL_DIR"
+            git -C "$SQUIRREL_DIR" checkout "$SQUIRREL_REF"
+          fi
+          git -C "$SQUIRREL_DIR" apply --check "$GITHUB_WORKSPACE/patches/cfmessageport-ipc.patch"
+          git -C "$SQUIRREL_DIR" apply "$GITHUB_WORKSPACE/patches/cfmessageport-ipc.patch"
+          echo "SQUIRREL_DIR=$SQUIRREL_DIR" >> "$GITHUB_ENV"
+
+      - name: Install SwiftLint
+        run: brew install swiftlint
+
+      - name: Lint Squirrel
+        working-directory: ${{ env.SQUIRREL_DIR }}
+        run: swiftlint
+
+      - name: Build Squirrel package
+        working-directory: ${{ env.SQUIRREL_DIR }}
+        run: ./action-build.sh package
+
+      - name: Prepare installer package
+        id: pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          app_version=$(bash -c 'source "$1/package/common.sh" && get_app_version' _ "$SQUIRREL_DIR" || true)
+          pkg_version="${app_version:-$SQUIRREL_REF}"
+          pkg_name="Squirrel-${pkg_version}.pkg"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$SQUIRREL_DIR/package/Squirrel.pkg" "$GITHUB_WORKSPACE/dist/$pkg_name"
+          sha256=$(shasum -a 256 "$GITHUB_WORKSPACE/dist/$pkg_name" | awk '{ print $1 }')
+
+          echo "Package: dist/$pkg_name"
+          echo "SHA256:  $sha256"
+          {
+            echo "pkg_version=$pkg_version"
+            echo "pkg_name=$pkg_name"
+            echo "pkg_path=dist/$pkg_name"
+            echo "pkg_sha256=$sha256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload Squirrel installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: squirrel-ipc-${{ steps.pkg.outputs.pkg_version }}-macos
+          path: ${{ steps.pkg.outputs.pkg_path }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: needs.resolve.outputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PKG_NAME: ${{ steps.pkg.outputs.pkg_name }}
+          PKG_PATH: ${{ steps.pkg.outputs.pkg_path }}
+          PKG_VERSION: ${{ steps.pkg.outputs.pkg_version }}
+          PKG_SHA256: ${{ steps.pkg.outputs.pkg_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$PKG_PATH" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$PKG_PATH" \
+              --target "$GITHUB_SHA" \
+              --title "Squirrel ${PKG_VERSION} (IPC patched)" \
+              --notes "$(printf 'Built from upstream `rime/squirrel` `%s` with `patches/cfmessageport-ipc.patch`.\n\n- Universal macOS package (`arm64` + `x86_64`)\n- File: `%s`\n- SHA-256: `%s`' "$SQUIRREL_REF" "$PKG_NAME" "$PKG_SHA256")"
+          fi
+
+      - name: Update Homebrew Cask
+        if: needs.resolve.outputs.release_tag != ''
+        env:
+          CASK_RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          CASK_VERSION: ${{ steps.pkg.outputs.pkg_version }}
+          CASK_SHA256: ${{ steps.pkg.outputs.pkg_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A tag checkout may be behind main. Base the cask update on main.
+          git fetch origin main
+          git switch -C update-homebrew-cask origin/main
+
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          path = pathlib.Path("Casks/squirrel-ipc.rb")
+          text = path.read_text(encoding="utf-8")
+          replacements = [
+              (
+                  r'(?m)^  release_tag = "[^"]+"$',
+                  f'  release_tag = "{os.environ["CASK_RELEASE_TAG"]}"',
+              ),
+              (
+                  r'(?m)^  version "[^"]+"$',
+                  f'  version "{os.environ["CASK_VERSION"]}"',
+              ),
+              (
+                  r'(?m)^  sha256 (?:"[^"]+"|:no_check)$',
+                  f'  sha256 "{os.environ["CASK_SHA256"]}"',
+              ),
+          ]
+          for pattern, replacement in replacements:
+              text, count = re.subn(pattern, replacement, text, count=1)
+              if count != 1:
+                  raise SystemExit(f"Failed to update Cask field: {pattern}")
+          path.write_text(text, encoding="utf-8")
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/squirrel-ipc.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew Cask is already up to date."
+            exit 0
+          fi
+          git commit -m "Update Homebrew Cask for Squirrel ${CASK_VERSION}"
+          git push origin HEAD:main

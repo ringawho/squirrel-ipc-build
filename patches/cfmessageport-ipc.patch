@@ -1,0 +1,256 @@
+diff --git a/sources/SquirrelApplicationDelegate.swift b/sources/SquirrelApplicationDelegate.swift
+index c603760..8f7d89c 100644
+--- a/sources/SquirrelApplicationDelegate.swift
++++ b/sources/SquirrelApplicationDelegate.swift
+@@ -5,6 +5,7 @@
+ //  Created by Leo Liu on 5/6/24.
+ //
+ 
++import CoreFoundation
+ import UserNotifications
+ import Sparkle
+ import AppKit
+@@ -18,6 +19,9 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
+   var config: SquirrelConfig?
+   var panel: SquirrelPanel?
+   var enableNotifications = false
++  weak var activeController: SquirrelInputController?
++  private var controllersByApp: [String: WeakControllerBox] = [:]
++  private var ipcServer: SquirrelIPCServer?
+   let updateController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+   var supportsGentleScheduledUpdateReminders: Bool {
+     true
+@@ -55,15 +59,41 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
+   func applicationWillFinishLaunching(_ notification: Notification) {
+     panel = SquirrelPanel(position: .zero)
+     addObservers()
++    ipcServer = SquirrelIPCServer(delegate: self)
++    ipcServer?.start()
+   }
+ 
+   func applicationWillTerminate(_ notification: Notification) {
++    ipcServer?.stop()
++    ipcServer = nil
+     // swiftlint:disable:next notification_center_detachment
+     NotificationCenter.default.removeObserver(self)
+     DistributedNotificationCenter.default().removeObserver(self)
+     panel?.hide()
+   }
+ 
++  func registerController(_ controller: SquirrelInputController, forApp bundleId: String?) {
++    activeController = controller
++    if let bundleId = bundleId, !bundleId.isEmpty {
++      controllersByApp[bundleId] = WeakControllerBox(controller)
++    }
++  }
++
++  private func resolveController(forApp bundleId: String?) -> SquirrelInputController? {
++    if let bundleId = bundleId, !bundleId.isEmpty {
++      return controllersByApp[bundleId]?.controller
++    }
++    return activeController
++  }
++
++  func currentAsciiMode(forApp bundleId: String? = nil) -> Bool? {
++    resolveController(forApp: bundleId)?.isAsciiMode
++  }
++
++  func setCurrentAsciiMode(_ enabled: Bool, forApp bundleId: String? = nil) -> Bool? {
++    resolveController(forApp: bundleId)?.setAsciiMode(enabled)
++  }
++
+   func deploy() {
+     print("Start maintenance...")
+     self.shutdownRime()
+@@ -324,3 +354,129 @@ extension NSApplication {
+     self.delegate as! SquirrelApplicationDelegate
+   }
+ }
++
++private final class WeakControllerBox {
++  weak var controller: SquirrelInputController?
++
++  init(_ controller: SquirrelInputController) {
++    self.controller = controller
++  }
++}
++
++private final class SquirrelIPCServer {
++  static let portName = "im.rime.inputmethod.Squirrel.ipc"
++
++  enum MessageID: Int32 {
++    case getAsciiMode = 1
++    case setAsciiMode = 2
++    case ping = 3
++  }
++
++  enum ReplyCode: UInt8 {
++    case nonAscii = 0x00
++    case ascii = 0x01
++    case unavailable = 0xFF
++  }
++
++  private var localPort: CFMessagePort?
++  private var runLoopSource: CFRunLoopSource?
++  private weak var delegate: SquirrelApplicationDelegate?
++
++  init(delegate: SquirrelApplicationDelegate) {
++    self.delegate = delegate
++  }
++
++  deinit {
++    stop()
++  }
++
++  func start() {
++    guard localPort == nil else { return }
++
++    var context = CFMessagePortContext(
++      version: 0,
++      info: Unmanaged.passUnretained(self).toOpaque(),
++      retain: nil,
++      release: nil,
++      copyDescription: nil
++    )
++    var shouldFreeInfo: DarwinBoolean = false
++    guard let port = CFMessagePortCreateLocal(
++      kCFAllocatorDefault,
++      Self.portName as CFString,
++      squirrelIPCCallback,
++      &context,
++      &shouldFreeInfo
++    ) else {
++      print("SquirrelIPCServer: failed to create CFMessagePort '\(Self.portName)'")
++      return
++    }
++
++    guard let source = CFMessagePortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
++      CFMessagePortInvalidate(port)
++      print("SquirrelIPCServer: failed to create run loop source")
++      return
++    }
++
++    CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
++    localPort = port
++    runLoopSource = source
++    print("SquirrelIPCServer: listening on '\(Self.portName)'")
++  }
++
++  func stop() {
++    if let source = runLoopSource {
++      CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
++      runLoopSource = nil
++    }
++    if let port = localPort {
++      CFMessagePortInvalidate(port)
++      localPort = nil
++    }
++  }
++
++  fileprivate func handleMessage(msgid: Int32, data: CFData?) -> ReplyCode {
++    guard let message = MessageID(rawValue: msgid) else {
++      return .unavailable
++    }
++    switch message {
++    case .ping:
++      return .ascii
++    case .getAsciiMode:
++      let bundleId = (data as Data?).flatMap { payload -> String? in
++        guard !payload.isEmpty else { return nil }
++        return String(data: payload, encoding: .utf8)
++      }
++      guard let asciiMode = delegate?.currentAsciiMode(forApp: bundleId) else {
++        return .unavailable
++      }
++      return asciiMode ? .ascii : .nonAscii
++    case .setAsciiMode:
++      guard let payload = data as Data?, let firstByte = payload.first else {
++        return .unavailable
++      }
++      let desired = firstByte != 0
++      let bundleId: String? = payload.count > 1
++        ? String(data: payload.dropFirst(), encoding: .utf8)
++        : nil
++      guard let resultingMode = delegate?.setCurrentAsciiMode(desired, forApp: bundleId) else {
++        return .unavailable
++      }
++      return resultingMode ? .ascii : .nonAscii
++    }
++  }
++}
++
++private func squirrelIPCCallback(
++  _ port: CFMessagePort?,
++  _ msgid: Int32,
++  _ data: CFData?,
++  _ info: UnsafeMutableRawPointer?
++) -> Unmanaged<CFData>? {
++  guard let info = info else { return nil }
++  let server = Unmanaged<SquirrelIPCServer>.fromOpaque(info).takeUnretainedValue()
++  let reply = server.handleMessage(msgid: msgid, data: data)
++  var byte = reply.rawValue
++  let replyData = Data(bytes: &byte, count: 1)
++  return Unmanaged.passRetained(replyData as CFData)
++}
+diff --git a/sources/SquirrelInputController.swift b/sources/SquirrelInputController.swift
+index bad53d9..9b9d97f 100644
+--- a/sources/SquirrelInputController.swift
++++ b/sources/SquirrelInputController.swift
+@@ -53,6 +53,7 @@ final class SquirrelInputController: IMKInputController {
+       currentApp = app
+       updateAppOptions()
+     }
++    NSApp.squirrelAppDelegate.registerController(self, forApp: client?.bundleIdentifier())
+ 
+     switch event.type {
+     case .flagsChanged:
+@@ -169,6 +170,10 @@ final class SquirrelInputController: IMKInputController {
+ 
+   override func activateServer(_ sender: Any!) {
+     self.client ?= sender as? IMKTextInput
++    if let app = client?.bundleIdentifier(), !app.isEmpty {
++      currentApp = app
++    }
++    NSApp.squirrelAppDelegate.registerController(self, forApp: client?.bundleIdentifier())
+     // print("[DEBUG] activateServer:")
+     var keyboardLayout = NSApp.squirrelAppDelegate.config?.getString("keyboard_layout") ?? ""
+     if keyboardLayout == "last" || keyboardLayout == "" {
+@@ -189,6 +194,7 @@ final class SquirrelInputController: IMKInputController {
+     // print("[DEBUG] initWithServer: \(server ?? .init()) delegate: \(delegate ?? "nil") client:\(client ?? "nil")")
+     super.init(server: server, delegate: delegate, client: client)
+     createSession()
++    NSApp.squirrelAppDelegate.registerController(self, forApp: self.client?.bundleIdentifier())
+   }
+ 
+   override func deactivateServer(_ sender: Any!) {
+@@ -275,6 +281,30 @@ final class SquirrelInputController: IMKInputController {
+     NSApp.squirrelAppDelegate.openWiki()
+   }
+ 
++  var isAsciiMode: Bool? {
++    guard session != 0 && rimeAPI.find_session(session) else {
++      return nil
++    }
++    return rimeAPI.get_option(session, "ascii_mode")
++  }
++
++  func setAsciiMode(_ enabled: Bool) -> Bool? {
++    if session == 0 || !rimeAPI.find_session(session) {
++      createSession()
++      guard session != 0 else { return nil }
++    }
++    let current = rimeAPI.get_option(session, "ascii_mode")
++    if current != enabled {
++      if enabled && !preedit.isEmpty {
++        rimeAPI.clear_composition(session)
++        show(preedit: "", selRange: .empty, caretPos: 0)
++        hidePalettes()
++      }
++      rimeAPI.set_option(session, "ascii_mode", enabled)
++    }
++    return rimeAPI.get_option(session, "ascii_mode")
++  }
++
+   deinit {
+     destroySession()
+   }
