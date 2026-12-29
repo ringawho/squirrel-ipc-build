@@ -150,6 +150,7 @@ jobs:
             git clone https://github.com/rime/squirrel.git "$SQUIRREL_DIR"
             git -C "$SQUIRREL_DIR" checkout "$SQUIRREL_REF"
           fi
+          git -C "$SQUIRREL_DIR" submodule update --init --depth 1 || git -C "$SQUIRREL_DIR" submodule update --init
           git -C "$SQUIRREL_DIR" apply --check "$GITHUB_WORKSPACE/patches/cfmessageport-ipc.patch"
           git -C "$SQUIRREL_DIR" apply "$GITHUB_WORKSPACE/patches/cfmessageport-ipc.patch"
           echo "SQUIRREL_DIR=$SQUIRREL_DIR" >> "$GITHUB_ENV"
