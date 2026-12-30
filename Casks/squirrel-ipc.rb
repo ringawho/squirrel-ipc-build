@@ -13,8 +13,8 @@ cask "squirrel-ipc" do
     skip "Cask is updated by the release workflow"
   end
 
-  conflicts_with cask: "squirrel"
-  depends_on macos: ">= :ventura"
+  conflicts_with cask: "squirrel-app"
+  depends_on macos: :ventura
 
   pkg "Squirrel-#{version}.pkg"
 
@@ -28,11 +28,11 @@ cask "squirrel-ipc" do
 
   caveats do
     <<~EOS
-      This build is ad-hoc signed. Install with `--no-quarantine`:
-        brew install --cask --no-quarantine ringawho/squirrel-ipc-build/squirrel-ipc
+      This build is ad-hoc signed. If macOS blocks Squirrel from running, run:
+        sudo xattr -dr com.apple.quarantine "/Library/Input Methods/Squirrel.app"
 
       If you previously installed the official Squirrel cask, uninstall it first:
-        brew uninstall --cask squirrel
+        brew uninstall --cask squirrel-app
 
       After upgrading, log out and log back in (or restart Squirrel) if input
       sources do not immediately pick up the new binary.

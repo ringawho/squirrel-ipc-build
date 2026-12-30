@@ -10,16 +10,19 @@ Companion Emacs dynamic module: [ringawho/squirrel-input-mode](https://github.co
 
 ```bash
 brew tap ringawho/squirrel-ipc-build https://github.com/ringawho/squirrel-ipc-build
-brew install --cask --no-quarantine ringawho/squirrel-ipc-build/squirrel-ipc
+brew trust ringawho/squirrel-ipc-build
+brew install --cask ringawho/squirrel-ipc-build/squirrel-ipc
 ```
 
 To upgrade later:
 
 ```bash
-brew upgrade --cask --no-quarantine ringawho/squirrel-ipc-build/squirrel-ipc
+brew upgrade --cask ringawho/squirrel-ipc-build/squirrel-ipc
 ```
 
-> If you previously installed the official `squirrel` cask, uninstall it first with `brew uninstall --cask squirrel`.
+> If you previously installed the official `squirrel-app` cask, uninstall it first with `brew uninstall --cask squirrel-app`.
+> If macOS blocks the ad-hoc signed build, remove its quarantine attribute with:
+> `sudo xattr -dr com.apple.quarantine "/Library/Input Methods/Squirrel.app"`
 
 ### Manual Installer
 
