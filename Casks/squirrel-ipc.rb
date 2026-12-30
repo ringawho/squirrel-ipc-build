@@ -2,7 +2,7 @@ cask "squirrel-ipc" do
   release_tag = "v1.1.2"
 
   version "1.1.2"
-  sha256 :no_check
+  sha256 "5eeeb9d79e78994d24f1469f4864bcd35fb74597764e376b59de98ad1711c179"
 
   url "https://github.com/ringawho/squirrel-ipc-build/releases/download/#{release_tag}/Squirrel-#{version}.pkg"
   name "Squirrel (IPC patched)"
